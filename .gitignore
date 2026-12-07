@@ -1,5 +1,12 @@
+# Variables de entorno
 .env
+
+# Volumenes de docker (bind mounts locales)
 config
 data
-certs
 logs
+backups
+backup.log
+
+# Certificados SSL
+certs

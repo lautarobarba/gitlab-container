@@ -4,18 +4,81 @@ services:
     container_name: gitlab
     image: gitlab/gitlab-ce:19.5.5-ce.0
     restart: always
-    env_file: .env
     hostname: ${HOSTNAME}
+    # Las variables del .env se usan solo para armar GITLAB_OMNIBUS_CONFIG (no se cargan con env_file)
     environment:
+      TZ: America/Argentina/Ushuaia
       GITLAB_OMNIBUS_CONFIG: |
-        # Add any other gitlab.rb configuration here, each on its own line
-        # External url. HTTP -> 80. HTTPS -> 433
+        # External url. HTTP -> 80. HTTPS -> 443
         external_url 'https://${HOSTNAME}'
-        # Container registry
+
+        # Container registry (mismo nginx, dominio propio)
         gitlab_rails['registry_enabled'] = true
-        # External url. HTTP -> 80. HTTPS -> 433
         registry_external_url 'https://${REGISTRY_HOSTNAME}'
-        # SMTP
+
+        # ===== Base de datos: PostgreSQL central (postgres-database-container) =====
+        # Se desactiva el PostgreSQL embebido de la imagen
+        postgresql['enable'] = false
+        gitlab_rails['db_adapter'] = 'postgresql'
+        gitlab_rails['db_encoding'] = 'unicode'
+        gitlab_rails['db_host'] = '${PG_HOST}'
+        gitlab_rails['db_port'] = ${PG_PORT}
+        gitlab_rails['db_database'] = '${PG_DATABASE}'
+        gitlab_rails['db_username'] = '${PG_USER}'
+        gitlab_rails['db_password'] = '${PG_PASS}'
+        # Base de metadatos del registry (misma instancia, base y usuario propios)
+        registry['database'] = {
+          # 'prefer': usa la base solo si los metadatos ya fueron importados (hoy el registry usa los del storage)
+          'enabled' => 'prefer',
+          'host' => '${PG_HOST}',
+          'port' => ${PG_PORT},
+          'dbname' => '${REGISTRY_PG_DATABASE}',
+          'user' => '${REGISTRY_PG_USER}',
+          'password' => '${REGISTRY_PG_PASS}',
+          'sslmode' => 'disable'
+        }
+
+        # ===== Archivos: RustFS (S3) =====
+        # Un bucket (S3_BUCKET) con un "bucket virtual" (prefijo) por tipo de objeto.
+        # proxy_download: RustFS es solo LAN, GitLab entrega los archivos.
+        gitlab_rails['object_store']['enabled'] = true
+        gitlab_rails['object_store']['proxy_download'] = true
+        gitlab_rails['object_store']['connection'] = {
+          'provider' => 'AWS',
+          'region' => '${S3_REGION}',
+          'aws_access_key_id' => '${S3_ACCESS_KEY}',
+          'aws_secret_access_key' => '${S3_SECRET_KEY}',
+          'endpoint' => '${S3_ENDPOINT}',
+          'path_style' => true
+        }
+        gitlab_rails['object_store']['objects']['artifacts']['bucket'] = '${S3_BUCKET}/artifacts'
+        gitlab_rails['object_store']['objects']['external_diffs']['bucket'] = '${S3_BUCKET}/external-diffs'
+        gitlab_rails['object_store']['objects']['lfs']['bucket'] = '${S3_BUCKET}/lfs'
+        gitlab_rails['object_store']['objects']['uploads']['bucket'] = '${S3_BUCKET}/uploads'
+        gitlab_rails['object_store']['objects']['packages']['bucket'] = '${S3_BUCKET}/packages'
+        gitlab_rails['object_store']['objects']['dependency_proxy']['bucket'] = '${S3_BUCKET}/dependency-proxy'
+        gitlab_rails['object_store']['objects']['terraform_state']['bucket'] = '${S3_BUCKET}/terraform-state'
+        gitlab_rails['object_store']['objects']['pages']['bucket'] = '${S3_BUCKET}/pages'
+        gitlab_rails['object_store']['objects']['ci_secure_files']['bucket'] = '${S3_BUCKET}/ci-secure-files'
+        gitlab_rails['object_store']['objects']['ci_catalog_bundles']['bucket'] = '${S3_BUCKET}/ci-catalog-bundles'
+        gitlab_rails['object_store']['objects']['duo_session_capsules']['bucket'] = '${S3_BUCKET}/duo-session-capsules'
+        # Imágenes del registry en el mismo bucket, bajo /registry. Sin redirect: el registry hace de proxy.
+        registry['storage'] = {
+          's3_v2' => {
+            'accesskey' => '${S3_ACCESS_KEY}',
+            'secretkey' => '${S3_SECRET_KEY}',
+            'bucket' => '${S3_BUCKET}',
+            'region' => '${S3_REGION}',
+            'regionendpoint' => '${S3_ENDPOINT}',
+            'pathstyle' => true,
+            'rootdirectory' => '/registry',
+            'checksum_disabled' => true
+          },
+          'redirect' => { 'disable' => true },
+          'delete' => { 'enabled' => true }
+        }
+
+        # ===== SMTP =====
         gitlab_rails['smtp_enable'] = true
         gitlab_rails['smtp_address'] = "${SMTP_SERVER}"
         gitlab_rails['smtp_port'] = ${SMTP_PORT}
@@ -27,31 +90,57 @@ services:
         gitlab_rails['smtp_openssl_verify_mode'] = "none"
         gitlab_rails['gitlab_email_from'] = '${SMTP_DEFAULT_FROM_EMAIL}'
         gitlab_rails['gitlab_email_reply_to'] = '${SMTP_DEFAULT_FROM_EMAIL}'
+
+        # ===== Login único (SSO) con Zitadel (OpenID Connect) =====
+        gitlab_rails['omniauth_enabled'] = true
+        gitlab_rails['omniauth_allow_single_sign_on'] = ['openid_connect']
+        gitlab_rails['omniauth_block_auto_created_users'] = false
+        gitlab_rails['omniauth_auto_link_ldap_user'] = false
+        gitlab_rails['omniauth_auto_link_saml_user'] = false
+        # Vincula por email una cuenta existente en el primer login por SSO
+        gitlab_rails['omniauth_auto_link_user'] = ["openid_connect"]
+        gitlab_rails['omniauth_providers'] = [
+          {
+            name: "openid_connect",
+            label: "Zitadel",
+            args: {
+              name: "openid_connect",
+              scope: ["openid", "profile", "email"],
+              response_type: "code",
+              issuer: "${OIDC_ISSUER}",
+              discovery: true,
+              client_auth_method: "basic",
+              # "sub" es el ID inmutable del usuario en Zitadel (no se puede elegir ni cambiar)
+              uid_field: "sub",
+              pkce: true,
+              client_options: {
+                identifier: "${OIDC_CLIENT_ID}",
+                secret: "${OIDC_CLIENT_SECRET}",
+                redirect_uri: "https://${HOSTNAME}/users/auth/openid_connect/callback"
+              }
+            }
+          }
+        ]
+
         # Deshabilito el WEB IDE y marketplace de extensiones
         gitlab_rails['web_ide_clientside_preview_enabled'] = false
         gitlab_rails['vscode_extension_marketplace_enabled'] = false
-        # Puma workers (reemplaza Unicorn desde GitLab 13+)
+        # Puma workers
         puma['worker_processes'] = 2
         puma['min_threads'] = 1
         puma['max_threads'] = 4
         # Sidekiq
         sidekiq['concurrency'] = 5
-        # PostgreSQL
-        postgresql['shared_buffers'] = "256MB"
-        postgresql['max_connections'] = 100
-        postgresql['work_mem'] = "8MB"
-        # Redis 
+        # Redis (embebido)
         redis['maxmemory'] = "200mb"
         redis['maxmemory_policy'] = "allkeys-lru"
-        # Prometheus y monitoreo interno 
-        # Deshabilitalo si no usás el monitoreo interno de GitLab
+        # Prometheus y monitoreo interno deshabilitados
         prometheus_monitoring['enable'] = false
         alertmanager['enable'] = false
         node_exporter['enable'] = false
         redis_exporter['enable'] = false
         postgres_exporter['enable'] = false
         gitlab_exporter['enable'] = false
-
         # Gitaly (ajuste de workers)
         gitaly['configuration'] = {
           concurrency: [
@@ -59,35 +148,8 @@ services:
             { 'rpc' => "/gitaly.SSHService/SSHUploadPack", 'max_per_repo' => 3 },
           ]
         }
-
-        # OmniAuth / Authentik OIDC
-        gitlab_rails['omniauth_enabled'] = true
-        gitlab_rails['omniauth_allow_single_sign_on'] = ['openid_connect']
-        gitlab_rails['omniauth_block_auto_created_users'] = false
-        gitlab_rails['omniauth_auto_link_ldap_user'] = false
-        gitlab_rails['omniauth_auto_link_saml_user'] = false
-        gitlab_rails['omniauth_auto_link_user'] = ["openid_connect"]
-
-        gitlab_rails['omniauth_providers'] = [
-          {
-            name: "openid_connect",
-            label: "Authentik",
-            args: {
-              name: "openid_connect",
-              scope: ["openid", "profile", "email"],
-              response_type: "code",
-              issuer: "${AUTHENTIK_ISSUER}",
-              discovery: true,
-              client_auth_method: "query",
-              uid_field: "preferred_username",
-              client_options: {
-                identifier: "${AUTHENTIK_CLIENT_ID}",
-                secret: "${AUTHENTIK_CLIENT_SECRET}",
-                redirect_uri: "https://${HOSTNAME}/users/auth/openid_connect/callback"
-              }
-            }
-          }
-        ]
+        # Backups (gitlab-backup): solo repos y config; base y archivos se respaldan aparte (ver README)
+        gitlab_rails['backup_keep_time'] = 0
     ports:
       #- ${APP_PORT}:80
       - ${APP_PORT}:443
@@ -97,5 +159,12 @@ services:
       - ./data:/var/opt/gitlab
       - ./certs/registry.desarrollosur.com.ar.crt:/etc/gitlab/ssl/registry.desarrollosur.com.ar.crt
       - ./certs/registry.desarrollosur.com.ar.key:/etc/gitlab/ssl/registry.desarrollosur.com.ar.key
-        #logging:
-        #driver: none
+    shm_size: 256m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+    extra_hosts:
+      # Permite alcanzar postgres_db (6001) y RustFS (9002) publicados en el host
+      - host.docker.internal:host-gateway
