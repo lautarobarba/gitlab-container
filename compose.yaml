@@ -2,7 +2,7 @@ name: gitlab
 services:
   gitlab:
     container_name: gitlab
-    image: gitlab/gitlab-ce:19.5.5-ce.0
+    image: gitlab/gitlab-ce:19.6.4-ce.0
     restart: always
     hostname: ${HOSTNAME}
     # Las variables del .env se usan solo para armar GITLAB_OMNIBUS_CONFIG (no se cargan con env_file)
