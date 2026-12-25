@@ -51,7 +51,7 @@ fi
 # --- 2) Configuración y secretos ---
 log ">> Configuración (config/, certs/, .env, compose.yaml)"
 FILE=${LOCAL_DIR}/${APP_NAME}-config-${FECHA}.tar.gz
-if tar -czf "${FILE}" config certs .env compose.yaml 2>>"${LOG_FILE}" && tar -tzf "${FILE}" | grep -q 'config/gitlab-secrets.json'; then
+if tar -czf "${FILE}" config certs .env compose.yaml 2>>"${LOG_FILE}" && tar -tzf "${FILE}" config/gitlab-secrets.json >/dev/null 2>&1; then
     log "STATUS: OK ($(du -h "${FILE}" | cut -f1), incluye gitlab-secrets.json)"
 else
     rm -f "${FILE}"; fail_step "no se pudo generar ${FILE}"
